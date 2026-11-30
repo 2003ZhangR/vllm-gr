@@ -186,7 +186,7 @@ def apply_scheduler_patch():
                 )
                 if duplicate_id is not None:
                     raise GRAdmissionError(f"GR request already exists: {duplicate_id}")
-                session = _prepare_gr_session(self, batch_request, first_native_request=request)
+                session = _prepare_gr_session(self, batch_request)
                 result = original_add_request(self, request)
                 _register_gr_session(self, session)
                 return result
