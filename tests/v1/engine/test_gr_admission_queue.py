@@ -456,14 +456,14 @@ def test_inprocess_admission_error_propagates_to_caller(scheduler):
 @pytest.mark.l1
 @pytest.mark.parametrize("scheduler", [True], indirect=True)
 @pytest.mark.parametrize(
-    ("prompt_lengths", "token_budget", "reason"),
+    ("prompt_lengths", "token_budget", "skip_second_read", "reason"),
     [
-        pytest.param((63, 18), 64, "scheduling token budget", id="token-budget"),
-        pytest.param((49, 49), 128, "total native KV capacity", id="kv-capacity"),
+        pytest.param((63, 18), 64, False, "scheduling token budget", id="token-budget"),
+        pytest.param((49, 49), 128, True, "total native KV capacity", id="kv-capacity"),
     ],
 )
 def test_enqueue_respects_prefix_cache_read_opt_out(
-    scheduler, prompt_lengths, token_budget, reason
+    scheduler, prompt_lengths, token_budget, skip_second_read, reason
 ):
     scheduler.max_num_scheduled_tokens = token_budget
     scheduler.scheduler_config.max_num_batched_tokens = token_budget
@@ -471,6 +471,8 @@ def test_enqueue_respects_prefix_cache_read_opt_out(
     for item, length in zip(request.items, prompt_lengths, strict=True):
         item.request.prompt_token_ids = np.full(length, 1, dtype=np.int64)
     request.items[0].request.sampling_params.skip_reading_prefix_cache = True
+    # A read-disabled first request still publishes its full prompt blocks.
+    request.items[1].request.sampling_params.skip_reading_prefix_cache = skip_second_read
     core = bare_core(scheduler, EngineCore)
 
     with pytest.raises(GRAdmissionError, match=reason):

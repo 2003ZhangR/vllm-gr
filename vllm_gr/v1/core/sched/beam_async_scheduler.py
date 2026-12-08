@@ -6,9 +6,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+from heapq import merge
+from itertools import chain, islice
 from typing import Any
 
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_gr.config.execution import validate_gr_execution_config
@@ -149,11 +152,19 @@ def gr_admission(scheduler: Any):
     allocate = manager.allocate_slots
 
     owner_ids = owner.request_ids
-    owner_id_set = frozenset(owner_ids)
+    owner_waiting = _AdmissionQueue(waiting, owner_ids)
+    owner_skipped = _AdmissionQueue(skipped, owner_ids)
     can_issue = can_issue_gr_stage(scheduler, owner)
-    pinned_blocks = ()
+    pinned_blocks: tuple[Any, ...] = ()
+    remaining_allocations = len(owner_ids)
     if can_issue and not owner.issued_stages and scheduler.pause_state == PauseState.UNPAUSED:
-        requests = tuple(scheduler.requests[request_id] for request_id in owner_ids)
+        # Match native selection: a later member can read an earlier member's full blocks.
+        queue_order = (
+            merge(owner_skipped, owner_waiting)
+            if scheduler.policy == SchedulingPolicy.PRIORITY
+            else chain(owner_skipped, owner_waiting)
+        )
+        requests = tuple(islice(queue_order, len(owner_ids)))
         error, free_blocks_needed, cached_blocks = _prefill_capacity(
             scheduler, requests, owner.max_decode_steps, at_enqueue=False
         )
@@ -166,20 +177,27 @@ def gr_admission(scheduler: Any):
             pinned_blocks = cached_blocks
 
     def reserve(request, num_new_tokens, *args, **kwargs):
-        if request.request_id not in owner_id_set:
+        nonlocal pinned_blocks, remaining_allocations
+        if request.request_id not in owner_waiting.owner_ids:
             raise RuntimeError("Asynchronous scheduling allocation escaped the execution owner")
         computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
         extent = request.num_prompt_tokens + owner.max_decode_steps
         kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
         result = allocate(request, num_new_tokens, *args, **kwargs)
+        if pinned_blocks and result is not None:
+            remaining_allocations -= 1
+            if not remaining_allocations:
+                # Native cascade attention counts request references after allocation.
+                manager.block_pool.free_blocks(reversed(pinned_blocks))
+                pinned_blocks = ()
         if result is None and owner.issued_stages:
             raise RuntimeError(
                 "Asynchronous scheduling lost reserved KV capacity after Beam generation"
             )
         return result
 
-    scheduler.waiting = _AdmissionQueue(waiting, owner_ids)
-    scheduler.skipped_waiting = _AdmissionQueue(skipped, owner_ids)
+    scheduler.waiting = owner_waiting
+    scheduler.skipped_waiting = owner_skipped
     manager.allocate_slots = reserve
     if not can_issue:
         scheduler.max_num_scheduled_tokens = 0
@@ -321,17 +339,39 @@ def _prefill_capacity(
     )
     cache_spec = groups[0].kv_cache_spec if len(groups) == 1 else None
     if isinstance(cache_spec, FullAttentionSpec):
+        block_size = cache_spec.block_size
         if at_enqueue:
-            # Assume all readable prefixes hit and share the longest one.
-            block_size = cache_spec.block_size
-            reusable_blocks = tuple(
+            # A member that skips reads can still publish full blocks for later members.
+            total_reusable = sum(
                 (length - 1) // block_size
                 for request, length in zip(requests, prompt_lengths, strict=True)
                 if not request.sampling_params.skip_reading_prefix_cache
             )
-            total_reusable = sum(reusable_blocks)
             prefill_tokens -= total_reusable * block_size
-            required_blocks -= total_reusable - max(reusable_blocks, default=0)
+            full_blocks = [length // block_size for length in prompt_lengths]
+            # Even with perfect sharing, the longest prompt needs its own full extent.
+            required_blocks -= min(total_reusable, sum(full_blocks) - max(full_blocks))
+        elif type(cache_spec) is FullAttentionSpec and len(requests) > 1:
+            # In a single dense group, one hash represents one physical block.
+            # A new block can bridge a gap before an existing, still-evictable hit.
+            published: set[bytes] = set()
+            group_ids = [0]
+            for index, request in enumerate(requests):
+                if index:
+                    # Even a read-disabled member publishes its complete prompt blocks.
+                    published.update(requests[index - 1].block_hashes)
+                if not manager.prefix_cache_lookup_enabled(request):
+                    continue
+                limit = (request.num_tokens - 1) // block_size
+                for block_hash in islice(request.block_hashes, limit):
+                    hit = manager.block_pool.get_cached_block(block_hash, group_ids)
+                    if hit is not None:
+                        (block,) = hit
+                        cached_blocks[block.block_id] = block
+                    elif block_hash not in published:
+                        break
+                    prefill_tokens -= block_size
+                    required_blocks -= 1
         else:
             for request in requests:
                 if not manager.prefix_cache_lookup_enabled(request):

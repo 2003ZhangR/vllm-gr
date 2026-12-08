@@ -606,6 +606,79 @@ def test_earlier_cold_member_preserves_later_prefix_hit(scheduler):
 
 @pytest.mark.l1
 @pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_pinned_prefix_is_not_shared_with_a_cold_member(scheduler):
+    add(scheduler, "warmup", prompt=33, n=1)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, receipt(output))
+
+    batch = make_multi_batch_request(max_tokens=1)
+    batch.items[0].request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
+    batch.items[1].request.prompt_token_ids = np.full(33, 2, dtype=np.int64)
+    warm, cold = add_batch(scheduler, batch).request_ids
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {warm: 1, cold: 33}
+    assert output.num_common_prefix_blocks == [0]
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+def test_cold_member_makes_cached_tail_reachable(scheduler):
+    manager = scheduler.kv_cache_manager
+    add(scheduler, "warmup", prompt=33, n=1)
+    output = scheduler.schedule()
+    head, tail = manager.get_block_ids("warmup")[0][:2]
+    scheduler.update_from_output(output, receipt(output))
+    manager.evict_blocks({head})
+
+    # The first member restores the missing head but has a different second block.
+    scheduler.max_num_scheduled_tokens = 34
+    batch = make_multi_batch_request(max_tokens=1)
+    for item in batch.items:
+        item.request.prompt_token_ids = np.full(33, 1, dtype=np.int64)
+    batch.items[0].request.prompt_token_ids[16] = 2
+    first, second = add_batch(scheduler, batch).request_ids
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {first: 33, second: 1}
+    assert output.num_common_prefix_blocks == [1]
+    assert manager.get_block_ids(second)[0][1] == tail
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("first_length", "second_length", "skip_first_read", "shared_blocks"),
+    [
+        pytest.param(33, 33, False, 2, id="cold-watermark"),
+        pytest.param(32, 33, False, 2, id="aligned-writer"),
+        pytest.param(33, 32, False, 1, id="recompute-last-token"),
+        pytest.param(49, 49, True, 3, id="write-only-first-member"),
+    ],
+)
+def test_cold_prefix_reused_within_one_prefill(
+    scheduler, first_length, second_length, skip_first_read, shared_blocks
+):
+    manager = scheduler.kv_cache_manager
+    manager.watermark_blocks = 2
+    batch = make_multi_batch_request(max_tokens=1)
+    batch.items[0].request.prompt_token_ids = np.full(first_length, 1, dtype=np.int64)
+    batch.items[0].request.sampling_params.skip_reading_prefix_cache = skip_first_read
+    batch.items[1].request.prompt_token_ids = np.full(second_length, 1, dtype=np.int64)
+    first, second = add_batch(scheduler, batch).request_ids
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {
+        first: first_length,
+        second: second_length - shared_blocks * 16,
+    }
+    assert output.num_common_prefix_blocks == [shared_blocks]
+    scheduler.update_from_output(output, receipt(output))
+    assert manager.block_pool.get_num_free_blocks() == 7
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("scheduler", [True], indirect=True)
 @pytest.mark.parametrize(
     ("prompt_length", "token_budget", "physical_blocks"),
     [
@@ -630,6 +703,7 @@ def test_warm_prefix_batch_fits_one_prefill(
     session = add_batch(scheduler, batch)
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == dict.fromkeys(session.request_ids, 1)
+    assert output.num_common_prefix_blocks == [prompt_length // 16]
     block_ids = {
         block_id
         for request_id in session.request_ids
